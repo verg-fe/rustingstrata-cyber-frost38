@@ -707,6 +707,22 @@ pub(crate) fn unpack_nvfp4(b: &[u8], mut emit: impl FnMut(usize, i16, f32, f32))
     }
 }
 
+/// Quantize a contiguous slice of `f32` values (length multiple of 32) into GGML `Q8_0` blocks (34 bytes per 32 floats).
+pub fn quantize_q8_0_into(src: &[f32], dst: &mut [u8]) {
+    assert!(src.len().is_multiple_of(32), "Q8_0 requires length multiple of 32");
+    assert_eq!(dst.len(), (src.len() / 32) * 34);
+    for (blk, out) in src.chunks_exact(32).zip(dst.chunks_exact_mut(34)) {
+        let amax = blk.iter().map(|v| v.abs()).fold(0.0f32, f32::max);
+        let d_f16 = f16::from_f32(amax / 127.0);
+        let d = d_f16.to_f32();
+        let inv = if d != 0.0 { 1.0 / d } else { 0.0 };
+        out[..2].copy_from_slice(&d_f16.to_le_bytes());
+        for (&v, q) in blk.iter().zip(out[2..34].iter_mut()) {
+            *q = (v * inv).round().clamp(-127.0, 127.0) as i8 as u8;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
@@ -770,5 +786,16 @@ mod tests {
             let c = if j < 8 { q & 15 } else { q >> 4 };
             assert_eq!(y[i], d[s] * KVALUES_FP4[c as usize] as f32, "value {i}");
         }
+    }
+
+    #[test]
+    fn q8_0_quantize_roundtrip() {
+        let src: Vec<f32> = (0..128).map(|i| ((i as f32 - 63.5) * 0.03125)).collect();
+        let mut q = vec![0u8; 4 * 34];
+        super::quantize_q8_0_into(&src, &mut q);
+        let mut rec = vec![0f32; 128];
+        dequant_row(Q8_0, &q, &mut rec);
+        let max_err = src.iter().zip(&rec).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        assert!(max_err < 0.025, "q8_0 roundtrip error too high: {max_err}");
     }
 }

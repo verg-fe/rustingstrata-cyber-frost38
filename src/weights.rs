@@ -305,7 +305,7 @@ impl<'a> Weights<'a> {
     }
 
     pub fn bake_lora(&mut self, loras: &[crate::model::Lora]) -> anyhow::Result<()> {
-        let mut todo = vec![];
+        let mut by_name: std::collections::BTreeMap<String, Vec<(&crate::model::Lora, &crate::model::LoraEntry)>> = std::collections::BTreeMap::new();
         for lora in loras {
             for (name, entry) in &lora.entries {
                 if name.ends_with("ffn_down_exps.weight") { continue; }
@@ -318,40 +318,56 @@ impl<'a> Weights<'a> {
                     crate::say!("lora: target {name} is {}x{}, adapter is {}x{}; skipping", base.rows, base.cols, entry.out_dim, entry.in_dim);
                     continue;
                 }
-                todo.push((lora, name, entry));
+                by_name.entry(name.clone()).or_default().push((lora, entry));
             }
         }
-        // Each target becomes an F32 copy: a dense model with every projection targeted needs 4 bytes a weight
-        // (about 100 GB for 27B), which swapped for minutes with no message (issue #142). Refuse that up front.
-        let mut names: Vec<&String> = todo.iter().map(|t| t.1).collect();
-        names.sort();
-        names.dedup();
-        let need: u64 = names.iter().map(|n| self.get(n).map_or(0, |t| (t.rows * t.cols * 4) as u64)).sum();
+        let force_f32 = std::env::var_os("STRATA_LORA_F32").is_some();
+        let pack_q8 = |cols: usize, rows: usize| !force_f32 && cols.is_multiple_of(64) && rows * cols > 262_144;
+        let need: u64 = by_name.keys().map(|n| self.get(n).map_or(0, |t| {
+            let dst_ty = if pack_q8(t.cols, t.rows) { GgmlType::Q8_0 } else { GgmlType::F32 };
+            (t.rows * dst_ty.row_bytes(t.cols as u64)) as u64
+        })).sum();
         if let Some(avail) = crate::memory::available_ram() {
-            anyhow::ensure!(need < avail, "lora: the adapter targets {} tensors, which take {} MB of host RAM as F32 once \
-                applied, and only {} MB is available; use an adapter with fewer targets (for example only attn_output and ffn_down)",
-                names.len(), need >> 20, avail >> 20);
+            anyhow::ensure!(need < avail, "lora: the adapter targets {} tensors, which take {} MB of host RAM once \
+                applied, and only {} MB is available; use an adapter with fewer targets",
+                by_name.len(), need >> 20, avail >> 20);
         }
-        if !names.is_empty() { crate::say!("lora: applying to {} tensors ({} MB as F32)", names.len(), need >> 20); }
-        for (lora, name, entry) in todo {
+        if !by_name.is_empty() {
+            crate::say!("lora: applying to {} tensors ({} MB as {})", by_name.len(), need >> 20, if force_f32 { "F32" } else { "Q8_0/F32" });
+        }
+        for (name, adapters) in &by_name {
             let base = self.get(name)?;
             let mut w = base.to_f32();
-            let (a, b) = (&entry.a[0], &entry.b[0]);
-            let (rank, in_dim) = (entry.rank, entry.in_dim);
-            let mult = if lora.alpha > 0.0 { lora.scale * lora.alpha / rank as f32 } else { lora.scale };
-            // Row o of W += sum over r of (m * B[o][r]) * row r of A: contiguous rows, one output row per task.
-            w.par_chunks_mut(in_dim).enumerate().for_each(|(o, row)| {
-                for r in 0..rank {
-                    let c = mult * b[o * rank + r];
-                    for (wv, av) in row.iter_mut().zip(&a[r * in_dim..(r + 1) * in_dim]) { *wv += c * av; }
+            for &(lora, entry) in adapters {
+                let (a, b) = (&entry.a[0], &entry.b[0]);
+                let (rank, in_dim) = (entry.rank, entry.in_dim);
+                let mult = if lora.alpha > 0.0 { lora.scale * lora.alpha / rank as f32 } else { lora.scale };
+                // Row o of W += sum over r of (m * B[o][r]) * row r of A: contiguous rows, one output row per task.
+                w.par_chunks_mut(in_dim).enumerate().for_each(|(o, row)| {
+                    for r in 0..rank {
+                        let c = mult * b[o * rank + r];
+                        for (wv, av) in row.iter_mut().zip(&a[r * in_dim..(r + 1) * in_dim]) { *wv += c * av; }
+                    }
+                });
+            }
+            let use_q8 = pack_q8(base.cols, base.rows);
+            let dst_ty = if use_q8 { GgmlType::Q8_0 } else { GgmlType::F32 };
+            let rb = dst_ty.row_bytes(base.cols as u64);
+            let mut bytes = vec![0u8; base.rows * rb].into_boxed_slice();
+            if use_q8 {
+                bytes.par_chunks_exact_mut(rb).zip(w.par_chunks_exact(base.cols)).for_each(|(dst_row, src_row)| {
+                    crate::quant::quantize_q8_0_into(src_row, dst_row);
+                });
+            } else {
+                for (dst_blk, &val) in bytes.chunks_exact_mut(4).zip(&w) {
+                    dst_blk.copy_from_slice(&val.to_le_bytes());
                 }
-            });
+            }
             self.built.remove(name);
             self.baked.remove(name);
-            let bytes: Box<[u8]> = w.iter().flat_map(|f| f.to_le_bytes()).collect();
             // `bytes` lives in `self.baked` until `clear_baked`, which removes the tensor below first.
             let data: &'a [u8] = unsafe { std::slice::from_raw_parts(bytes.as_ptr(), bytes.len()) };
-            let t = Tensor { ty: crate::quant::GgmlType::F32, cols: base.cols, rows: base.rows, data, scale: 1.0 };
+            let t = Tensor { ty: dst_ty, cols: base.cols, rows: base.rows, data, scale: 1.0 };
             self.baked.insert(name.clone(), bytes);
             self.built.insert(name.clone(), t);
             self.lora_baked.insert(name.clone());
