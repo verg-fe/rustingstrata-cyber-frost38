@@ -39,11 +39,12 @@ impl Mailbox {
 pub struct CpuWorker {
     _mem: Buf,
     host: usize,
-    /// Device address of the mailboxes (layer `il` at `dev + 4 * il * layout.stride`).
+    /// Device address of the mailboxes (slot `mb_slot` at `dev + 4 * mb_slot * layout.stride`).
     pub dev: u64,
     pub layout: Mailbox,
     seq: u32,
-    layers: Vec<usize>,
+    /// Execution order `(mb_slot, physical_layer)` visited in each forward.
+    schedule: Vec<(usize, usize)>,
     tx: Option<mpsc::Sender<u32>>,
     stop: Arc<AtomicBool>,
     busy_ns: Arc<AtomicU64>,
@@ -53,9 +54,16 @@ pub struct CpuWorker {
 impl CpuWorker {
     /// Mailboxes cover layers up to the largest of `moe_layers`. Safety: `m` must outlive the worker (it is joined on drop).
     pub fn new(m: &Model, gpu: &dyn Backend, moe_layers: Vec<usize>) -> anyhow::Result<CpuWorker> {
+        let schedule = moe_layers.into_iter().map(|il| (il, il)).collect();
+        Self::new_scheduled(m, gpu, schedule)
+    }
+
+    /// Scheduled worker supporting multiple passes (e.g. `--inkling-loop`) where each pass assigns
+    /// distinct mailbox slots `mb_slot` mapped to physical weight layer `il`.
+    pub fn new_scheduled(m: &Model, gpu: &dyn Backend, schedule: Vec<(usize, usize)>) -> anyhow::Result<CpuWorker> {
         let c = &m.cfg;
         let layout = Mailbox::new(c.n_expert_used, c.n_embd);
-        let len = layout.stride * moe_layers.iter().max().map_or(0, |&il| il + 1);
+        let len = layout.stride * schedule.iter().map(|&(slot, _)| slot + 1).max().unwrap_or(0);
         let (mem, host) = gpu.host_mailbox(len)?;
         let (host, dev) = (host as usize, mem.addr());
 
@@ -64,8 +72,8 @@ impl CpuWorker {
         let (st, bn) = (stop.clone(), busy_ns.clone());
         let mp = m as *const Model as usize;
         let lay = Mailbox::new(c.n_expert_used, c.n_embd);
-        let layers = moe_layers.clone();
-        // STRATA_TEST_WORKER_DELAY=ms: answer some requests (layer and seq picked by a hash) that much later, as a
+        let sched = schedule.clone();
+        // STRATA_TEST_WORKER_DELAY=ms: answer some requests (slot and seq picked by a hash) that much later, as a
         // worker reading experts from a cold drive would (tests the combines that give up).
         let delay = std::env::var("STRATA_TEST_WORKER_DELAY").ok().and_then(|v| v.parse::<u64>().ok()).map(Duration::from_millis);
         // The loop runs on a thread of its own pool, so the expert passes start on it at once and it takes part
@@ -79,8 +87,8 @@ impl CpuWorker {
             let pre = crate::weights::Prefetch::start();
             let w = |i: usize| host as *mut u32 as usize + 4 * i;
             while let Ok(seq) = rx.recv() {
-                for &il in &moe_layers {
-                    let b = il * lay.stride;
+                for &(mb_slot, il) in &sched {
+                    let b = mb_slot * lay.stride;
                     let at = |o: usize| (w(b + o)) as *mut u32;
                     // Skip the layer on its skip flag, or on a newer seq anywhere (the GPU already moved on to the
                     // next token, so it did not wait for this one). Waiting for the old seq would hang.
@@ -140,7 +148,7 @@ impl CpuWorker {
                     }
                     // SeqCst fences (mfence on x86) also order and flush write-combining stores (Vulkan maps the
                     // mailbox through the BAR): y before DONE, and DONE out now.
-                    if let Some(d) = delay { if (seq as usize * 31 + il) % 17 == 0 { std::thread::sleep(d) } }
+                    if let Some(d) = delay { if (seq as usize * 31 + mb_slot) % 17 == 0 { std::thread::sleep(d) } }
                     fence(Ordering::SeqCst);
                     unsafe { at(DONE).write_volatile(seq) };
                     fence(Ordering::SeqCst);
@@ -148,8 +156,10 @@ impl CpuWorker {
                 }
             }
         }))?;
-        Ok(CpuWorker { _mem: mem, host, dev, layout, seq: 0, layers, tx: Some(tx), stop, busy_ns, thread: Some(thread) })
+        Ok(CpuWorker { _mem: mem, host, dev, layout, seq: 0, schedule, tx: Some(tx), stop, busy_ns, thread: Some(thread) })
     }
+
+    pub fn schedule(&self) -> &[(usize, usize)] { &self.schedule }
 
     /// Start a new token: returns the sequence number the GPU must publish with.
     pub fn begin(&mut self) -> u32 {
@@ -158,9 +168,9 @@ impl CpuWorker {
         self.seq
     }
 
-    /// Routing of layer `il` from the last finished request, all its tokens: (expert id, routed weight, slot or -1).
-    pub fn routing(&self, il: usize) -> Vec<(i32, f32, i32)> {
-        let b = il * self.layout.stride;
+    /// Routing of mailbox slot `mb_slot` from the last finished request, all its tokens: (expert id, routed weight, slot or -1).
+    pub fn routing(&self, mb_slot: usize) -> Vec<(i32, f32, i32)> {
+        let b = mb_slot * self.layout.stride;
         let rd = |o: usize| unsafe { (self.host as *const u32).add(b + o).read_volatile() };
         let k = self.layout.k * (rd(NTOK) as usize).clamp(1, TMAX);
         // One bulk read: on Vulkan the mailbox is BAR memory, where each host read is a slow uncached access.
@@ -169,15 +179,15 @@ impl CpuWorker {
         (0..k).map(|j| (v[j] as i32, f32::from_bits(v[k + j]), v[2 * k + j] as i32)).collect()
     }
 
-    /// The first layer whose combine gave up waiting (verdict 2) in the last request: the layers before it ran.
+    /// The first mailbox slot whose combine gave up waiting (verdict 2) in the last request: the layers before it ran.
     pub fn stalled_layer(&self) -> Option<usize> {
-        self.layers.iter().copied().find(|&il| unsafe { (self.host as *const u32).add(il * self.layout.stride + VERDICT).read_volatile() } == 2)
+        self.schedule.iter().map(|&(slot, _)| slot).find(|&slot| unsafe { (self.host as *const u32).add(slot * self.layout.stride + VERDICT).read_volatile() } == 2)
     }
 
-    /// Wait until the worker has answered layer `il` of the current request, then reopen the layer's verdict so its
+    /// Wait until the worker has answered mailbox slot `mb_slot` of the current request, then reopen the slot's verdict so its
     /// combine can run again.
-    pub fn wait_done(&self, il: usize) -> anyhow::Result<()> {
-        let at = |o: usize| unsafe { (self.host as *mut u32).add(il * self.layout.stride + o) };
+    pub fn wait_done(&self, mb_slot: usize) -> anyhow::Result<()> {
+        let at = |o: usize| unsafe { (self.host as *mut u32).add(mb_slot * self.layout.stride + o) };
         while unsafe { at(DONE).read_volatile() } != self.seq {
             anyhow::ensure!(!self.thread.as_ref().is_some_and(|t| t.is_finished()), "the CPU expert worker stopped");
             std::thread::sleep(Duration::from_micros(50));

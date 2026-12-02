@@ -40,6 +40,7 @@ pub mod hy4;
 pub mod gigachat4;
 pub mod kolibri;
 pub mod inkling2;
+pub mod qwen4_loop;
 pub mod ngram;
 pub mod raon;
 pub mod kv_turbo;

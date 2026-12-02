@@ -154,6 +154,9 @@ struct Engine {
     /// GGUF LoRA adapter(s) to apply at runtime as "path:scale" (repeatable; CPU and GPU).
     #[arg(long, value_name = "PATH:SCALE", action = clap::ArgAction::Append)]
     lora: Vec<String>,
+    /// Inkling-2-Mini loop controller directory (`loop_config.json` + `loop_controllers.safetensors`) for qwen4exp.
+    #[arg(long, value_name = "DIR")]
+    inkling_loop: Option<PathBuf>,
     /// Keep the think block of earlier replies in the prompt (Qwen3.5/3.6 templates' `preserve_thinking`; a request
     /// can set it in `chat_template_kwargs`). The template drops it from replies before the last user message, so
     /// each new user message changes the earlier text and the whole conversation is prefilled again; with this, a
@@ -553,6 +556,7 @@ impl Engine {
             Err(e) if self.cpu_fallback => { say!("no GPU backend ({e:#}), running on the CPU"); None }
             r => r?,
         };
+        anyhow::ensure!(m.qwen4_loop.is_none() || bk.is_some(), "--inkling-loop requires --gpu");
         let path = calibration_path(model, bk.as_ref().map_or("cuda", |b| b[0].name()), &self.device);
         let mut v: serde_json::Value = std::fs::read(&path).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
         if let Some(gpu) = bk.as_ref().map(|b| b[0].device()).filter(|gpu| !calibration_fits(&v, gpu)) {
@@ -966,7 +970,23 @@ fn chunk_env_updates(n: usize, present: impl Fn(&str) -> bool) -> Vec<(&'static 
 
 impl Engine {
     fn load_inference_model<'a>(&self, g: &'a Gguf, aux: Option<&'a Gguf>) -> anyhow::Result<Model<'a>> {
-        Model::load_with_matvec(g, aux, &self.lora_specs(), self.fast_cpu && !self.gpu)
+        let mut m = Model::load_with_matvec(g, aux, &self.lora_specs(), self.fast_cpu && !self.gpu)?;
+        if let Some(dir) = &self.inkling_loop {
+            let spec = rusting_strata::qwen4_loop::Qwen4LoopSpec::load(dir, &m.cfg)?;
+            say!(
+                "inkling-loop: loaded {} (mode={}, band=[{}, {}), passes={}, rank={}, block_size={}, {:.1} MB)",
+                dir.display(),
+                spec.cfg.mode,
+                spec.cfg.loop_start,
+                spec.cfg.loop_end,
+                spec.cfg.num_passes,
+                spec.cfg.gate_rank,
+                spec.cfg.block_size,
+                spec.ram_bytes() as f64 / 1048576.0,
+            );
+            m.qwen4_loop = Some(spec);
+        }
+        Ok(m)
     }
 
     pub fn lora_specs(&self) -> Vec<(String, f32)> {

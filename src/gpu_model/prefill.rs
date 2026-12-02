@@ -2,7 +2,7 @@
 //! run as grouped GEMMs over the chunk's (token, expert) pairs sorted by expert; experts not resident in the cache are
 //! copied into a small staging area, a group of them at a time, each group's copy beside the previous group's GEMMs.
 
-use super::{Ffn, GpuModel, HcAt, Mixer};
+use super::{Ffn, GpuModel, HcAt, LoopPassMixer, Mixer};
 use crate::cpu_worker::TMAX;
 use crate::backend::{BATCHED, Backend, Buf, GEMM_BM, SAME_X};
 use crate::expert_cache::MATS;
@@ -16,6 +16,44 @@ const STAGE: usize = 16;
 /// hyper-connection read and PLE temporaries (`xn` .. `pv`), which run outside both.
 struct Lay { h: usize, a: usize, b: usize, c: usize, d: usize, e: usize, rl: usize, wts: usize, ge: usize, ye: usize, shg: usize, shy: usize, sg: usize, hr: usize,
              xn: usize, lo: usize, hg: usize, pk: usize, pq: usize, pg: usize, pn: usize, pv: usize, inj: usize, mix: usize, mo: usize, emb: usize }
+
+struct PrefillLoopScratch {
+    pre_loop_x: Buf,
+    blocks: Buf,
+    last: Buf,
+    blocks2: Option<Buf>,
+    last2: Option<Buf>,
+    msg: Buf,
+    gate: Buf,
+}
+
+impl PrefillLoopScratch {
+    fn bytes(&self) -> usize {
+        self.pre_loop_x.len()
+            + self.blocks.len()
+            + self.last.len()
+            + self.blocks2.as_ref().map_or(0, Buf::len)
+            + self.last2.as_ref().map_or(0, Buf::len)
+            + self.msg.len()
+            + self.gate.len()
+    }
+}
+
+#[derive(Clone, Copy)]
+enum PrefillPhase {
+    Normal,
+    Pass0 { li: usize, n_loop: usize },
+    Extra { p_idx: usize, li: usize, n_loop: usize, is_final: bool },
+    Mtp,
+}
+
+#[derive(Clone, Copy)]
+struct PrefillStep {
+    il: usize,
+    phase: PrefillPhase,
+    is_final: bool,
+    next_moe_il: Option<usize>,
+}
 
 pub(super) struct Scratch {
     pub chunk: usize,
@@ -31,6 +69,7 @@ pub(super) struct Scratch {
     ints: Buf,
     tiles: Buf,
     staging: Buf,
+    qwen4_loop: Option<PrefillLoopScratch>,
 }
 
 impl Scratch {
@@ -84,6 +123,22 @@ impl Scratch {
             (hg, mix, mo) = (take(md), take(ne), take(ne));
             total = at;
         }
+        let qwen4_loop = match &m.qwen4_loop {
+            Some(ql) if ql.is_inkling2() => {
+                let nb = ql.n_blocks.saturating_sub(1).max(1);
+                let more = ql.cfg.num_passes > 2;
+                Some(PrefillLoopScratch {
+                    pre_loop_x: gpu.zeros::<f32>(chunk * hd)?,
+                    blocks: gpu.zeros::<f32>(nb * chunk * ne)?,
+                    last: gpu.zeros::<f32>(chunk * ne)?,
+                    blocks2: if more { Some(gpu.zeros::<f32>(nb * chunk * ne)?) } else { None },
+                    last2: if more { Some(gpu.zeros::<f32>(chunk * ne)?) } else { None },
+                    msg: gpu.zeros::<f32>(2 * chunk * ne)?,
+                    gate: gpu.zeros::<f32>(chunk * ql.cfg.gate_rank)?,
+                })
+            }
+            _ => None,
+        };
         let n_tiles = 3 * (chunk * k / GEMM_BM + 2 * c.n_expert);
         Ok(Scratch {
             chunk, lay: Lay { h, a, b, c: c2, d, e, rl, wts, ge, ye, shg, shy, sg, hr, xn, lo, hg, pk, pq, pg, pn, pv, inj, mix, mo, emb },
@@ -93,6 +148,7 @@ impl Scratch {
             dflash_mean: if c.dflash.is_some() && c.hc_n > 0 { Some(gpu.zeros::<f32>(ne * chunk)?) } else { None },
             ints: gpu.zeros::<i32>(3 * chunk * k)?, tiles: gpu.zeros::<u64>(2 * n_tiles)?,
             staging: gpu.zeros::<u8>(if c.is_moe() { 3 * STAGE * stage_bytes } else { 0 })?,
+            qwen4_loop,
         })
     }
 
@@ -104,6 +160,7 @@ impl Scratch {
             + self.ints.len()
             + self.tiles.len()
             + self.staging.len()
+            + self.qwen4_loop.as_ref().map_or(0, PrefillLoopScratch::bytes)
     }
 }
 
@@ -458,8 +515,50 @@ impl GpuModel<'_> {
             Ok(at(l.hr))
         };
         let sx = if dense.is_some() { 0 } else { SAME_X };
-        for (il, ly) in self.layers.iter().enumerate().map(|(i, ly)| (self.first + i, ly)).chain(mtp.map(|mh| (c.n_layer, &mh.layer))) {
-            if il < c.n_layer {
+        anyhow::ensure!(rows.is_none() || self.qwen4_loop.is_none(), "prefill_chunk: --inkling-loop does not support rows batch mode");
+        let mut steps: Vec<PrefillStep> = Vec::with_capacity(
+            self.layers.len() + self.qwen4_loop.as_ref().map_or(0, |ql| ql.passes.len() * ql.n_loop()) + 1,
+        );
+        if let Some(ql) = &self.qwen4_loop {
+            let n_loop = ql.n_loop();
+            let ep = ql.passes.len();
+            for il in 0..ql.loop_start {
+                steps.push(PrefillStep { il, phase: PrefillPhase::Normal, is_final: true, next_moe_il: None });
+            }
+            for li in 0..n_loop {
+                steps.push(PrefillStep { il: ql.loop_start + li, phase: PrefillPhase::Pass0 { li, n_loop }, is_final: ep == 0, next_moe_il: None });
+            }
+            for p_idx in 0..ep {
+                let is_final = p_idx + 1 == ep;
+                for li in 0..n_loop {
+                    steps.push(PrefillStep { il: ql.loop_start + li, phase: PrefillPhase::Extra { p_idx, li, n_loop, is_final }, is_final, next_moe_il: None });
+                }
+            }
+            for il in ql.loop_end..c.n_layer {
+                steps.push(PrefillStep { il, phase: PrefillPhase::Normal, is_final: true, next_moe_il: None });
+            }
+        } else {
+            for i in 0..self.layers.len() {
+                steps.push(PrefillStep { il: self.first + i, phase: PrefillPhase::Normal, is_final: true, next_moe_il: None });
+            }
+        }
+        if mtp.is_some() {
+            steps.push(PrefillStep { il: c.n_layer, phase: PrefillPhase::Mtp, is_final: true, next_moe_il: None });
+        }
+        let mut next_moe = None;
+        for st in steps.iter_mut().rev() {
+            st.next_moe_il = next_moe;
+            if st.il < c.n_layer && c.is_moe_layer(st.il) {
+                next_moe = Some(st.il);
+            }
+        }
+        for &step_item in &steps {
+            let (il, ly) = if matches!(step_item.phase, PrefillPhase::Mtp) {
+                (c.n_layer, &mtp.unwrap().layer)
+            } else {
+                (step_item.il, &self.layers[step_item.il - self.first])
+            };
+            if il < c.n_layer && step_item.is_final {
                 if let (Some(pff), Some(eg)) = (&pf.feat, self.mtp.as_ref().and_then(|mh| mh.eagle.as_ref()).filter(|_| fill)) {
                     if let Some(idx) = eg.cfg.extract_layers.iter().position(|&el| el == il) {
                         for r in 0..t {
@@ -468,7 +567,7 @@ impl GpuModel<'_> {
                     }
                 }
             }
-            if let Some(mh) = mtp.filter(|_| il == c.n_layer) {
+            if let Some(mh) = mtp.filter(|_| matches!(step_item.phase, PrefillPhase::Mtp)) {
                 // Its entry for token i pairs the token with the hidden state before it (`mtp_run`): h gets the last
                 // hidden state of the previous chunk, then rows 0..t - 1; the first token of the sequence has none.
                 let skip = (self.pos == 0) as usize;
@@ -486,6 +585,36 @@ impl GpuModel<'_> {
                 step += 8;
                 rope += 8;
             }
+            let (alt_state, loop_gate_addrs) = match step_item.phase {
+                PrefillPhase::Pass0 { li: 0, .. } => {
+                    if let (Some(ql), Some(pfl)) = (&self.qwen4_loop, &pf.qwen4_loop)
+                        && ql.mode_inkling2
+                    {
+                        g.dtod(&pf.slab, 0, &pfl.pre_loop_x, 0, 4 * t * d)?;
+                    }
+                    (None, None)
+                }
+                PrefillPhase::Extra { p_idx, li, .. } => {
+                    let ql = self.qwen4_loop.as_ref().unwrap();
+                    let gates_opt = if ql.mode_inkling2 {
+                        let pfl = pf.qwen4_loop.as_ref().unwrap();
+                        if li == 0 {
+                            g.dtod(&pfl.pre_loop_x, 0, &pf.slab, 0, 4 * t * d)?;
+                        }
+                        let (prev_blocks, prev_last) = if p_idx % 2 == 0 {
+                            (pfl.blocks.addr(), pfl.last.addr())
+                        } else {
+                            (pfl.blocks2.as_ref().unwrap().addr(), pfl.last2.as_ref().unwrap().addr())
+                        };
+                        let q_addr = ql.query.as_ref().unwrap().addr() + (4 * li * 2 * ne) as u64;
+                        g.ink_mix_n(prev_blocks, ql.n_blocks - 1, prev_last, q_addr, 2, pfl.msg.addr(), ne, t)?;
+                        let (ag, mg) = &ql.gates[li];
+                        Some((ag, mg, pfl.msg.addr(), pfl.msg.addr() + (4 * t * ne) as u64, pfl.gate.addr(), ql.gate_rank))
+                    } else { None };
+                    (Some(&ql.passes[p_idx][li]), gates_opt)
+                }
+                _ => (None, None),
+            };
             // Hyper-connections / mHC: mixer and FFN outputs go to "mix" and "mo", then into the streams.
             // A batched step (`rows`) may take the decode GEMM; one request keeps the prefill GEMM's bits.
             let bf = if rows.is_some() { BATCHED } else { 0 };
@@ -509,13 +638,22 @@ impl GpuModel<'_> {
             } else {
                 match (&ly.attn_norm, &ly.hc) {
                     (Some(an), _) => g.rms_norm(x, ne, an.ptr, h, ne, ne, t, eps)?,
-                    (None, Some(hr)) => self.hc_read(&hr[0], x, t, &ha)?,
+                    (None, Some(hr)) => {
+                        self.hc_read(&hr[0], x, t, &ha)?;
+                        if let Some((ag, _, attn_msg, _, gate_buf, rank)) = loop_gate_addrs {
+                            g.ink_ctrl_n(ag.down.addr(), ag.gain.addr(), ag.forget.addr(), h, 1, attn_msg, gate_buf, h, ne, rank, 1, t)?;
+                        }
+                    }
                     _ => unreachable!(),
                 }
             }
             if dense.is_some() { rot(h, ne, 0, t)?; }
             match &ly.mixer {
                 Mixer::Delta { qkv, gate, beta, alpha, dt_bias, a, conv_w, norm, out, conv, s, .. } => {
+                    let (conv_buf, s_buf) = match alt_state {
+                        Some(LoopPassMixer::Delta { conv: ac, s: as_, .. }) => (&ac[self.cur], &as_[self.cur]),
+                        _ => (&conv[self.cur], &s[self.cur]),
+                    };
                     let (eb, eg) = (at(l.e), at(l.e + n * nv));
                     // Rows mode: this layer's part of `Batch::kvt` holds each row's conv and scan state (`batch_rows`).
                     // Rows of one slot scan in order, so a launch takes a run of rows with distinct slots.
@@ -538,7 +676,7 @@ impl GpuModel<'_> {
                             let (st, o) = (sl[r0..r1].iter().map(|&s| conv[s].addr()).collect::<Vec<_>>(), (4 * r0 * channels) as u64);
                             g.conv_silu_rows(at(l.a) + o, tab(r0), &st, conv_w.ptr, at(l.c) + o, channels, c.ssm_conv, eps)?;
                         },
-                        None => g.conv_seq(at(l.a), conv[self.cur].addr(), conv_w.ptr, at(l.c), channels, c.ssm_conv, t, 0, 0)?,
+                        None => g.conv_seq(at(l.a), conv_buf.addr(), conv_w.ptr, at(l.c), channels, c.ssm_conv, t, 0, 0)?,
                     }
                     // The beta and alpha GEMMs (16 blocks each) run beside the norm: batch launches alternate streams.
                     g.batch(&mut || {
@@ -559,7 +697,7 @@ impl GpuModel<'_> {
                                 g.deltanet_rows(at(l.c) + (4 * r0 * channels) as u64, tab(r0), &st, eb + (4 * r0 * nv) as u64, eg + (4 * r0 * nv) as u64,
                                                 at(l.d) + (4 * r0 * c.ssm_d_inner) as u64, nk, nv, c.k_interleave, dk, dv, scale, channels)?;
                             },
-                            None => g.deltanet(at(l.c), s[self.cur].addr(), eb, eg, 0, 0, at(l.d), nk, nv, c.k_interleave, dk, dv, scale, t, channels, 0, 0)?,
+                            None => g.deltanet(at(l.c), s_buf.addr(), eb, eg, 0, 0, at(l.d), nk, nv, c.k_interleave, dk, dv, scale, t, channels, 0, 0)?,
                         }
                         Ok(())
                     };
@@ -572,7 +710,7 @@ impl GpuModel<'_> {
                         g.batch(&mut || { scan()?; g.gemm_dense(gate, t, hm, ne, at(l.b), c.ssm_d_inner, sx | bf) })?;
                     }
                     probe(&mut tr, "deltanet", &pf.slab, at(l.d), c.ssm_d_inner, t)?;
-                    probe(&mut tr, "state", &s[self.cur], s[self.cur].addr(), s[self.cur].len() / 4, 1)?;
+                    probe(&mut tr, "state", s_buf, s_buf.addr(), s_buf.len() / 4, 1)?;
                     probe(&mut tr, "z", &pf.slab, at(l.b), c.ssm_d_inner, t)?;
                     if ly.hc.is_some() { g.norm_gate_sig(at(l.d), norm.ptr, at(l.b), dv, t * nv, eps, 0)?; } else { g.norm_gate(at(l.d), norm.ptr, at(l.b), dv, t * nv, eps)?; }
                     let perm = self.bufs.get("hperm").map_or(0, |b| b.addr());
@@ -594,6 +732,12 @@ impl GpuModel<'_> {
                     g.gemm_dense(o, t, rot(at(l.d), nh * hd, 0, t)?, nh * hd, mx, ne, mact | BATCHED)?;
                 }
                 Mixer::Attn { q, k, v, qn, kn, o, kc, vc, qsa, sink } => {
+                    let (kc_buf, vc_buf, qsa_state) = match alt_state {
+                        Some(LoopPassMixer::Attn { kc: ak, vc: av, qsa_pool }) => {
+                            (&ak[self.cur], &av[self.cur], qsa.as_ref().zip(qsa_pool.as_ref()).map(|(a, (pool, ring))| (a, pool, *ring)))
+                        }
+                        _ => (&kc[self.cur], &vc[self.cur], qsa.as_ref().map(|a| (a, &a.pool, a.ring))),
+                    };
                     let (kraw, kk, vv) = (at(l.c), at(l.c + n * kv), at(l.c + 2 * n * kv));
                     let qs = if c.q_gate { 2 * hd } else { hd };
                     let use_rope = c.rope_layer.get(il).copied().unwrap_or(true);
@@ -604,21 +748,21 @@ impl GpuModel<'_> {
                     g.gemm_dense(v, t, hm, ne, vv, kv, SAME_X)?;
                     g.rms_norm(kraw, hd, kn.ptr, kk, hd, hd, t * nkv, eps)?;
                     if use_rope { self.rope_chunk(kk, hd, t, nkv, rope)?; }
-                    g.kv_store(kk, vv, kc[self.cur].addr(), vc[self.cur].addr(), kv, t, step, hd)?;
+                    g.kv_store(kk, vv, kc_buf.addr(), vc_buf.addr(), kv, t, step, hd)?;
                     // QSA: region c (free after kv_store) holds the raw indexer keys, raw queries and normed queries.
-                    let (qm, mw) = match (qsa, &self.qsa) {
-                        (Some(a), Some(b)) => {
+                    let (qm, mw) = match (qsa_state, &self.qsa) {
+                        (Some((a, qpool, qring)), Some(b)) => {
                             let (ik, iq, iqn) = (at(l.c), at(l.c + n * super::QSA_D), at(l.c + n * (1 + super::QSA_H) * super::QSA_D));
                             let (dq, nq) = (super::QSA_D, super::QSA_H * super::QSA_D);
                             g.gemm_dense(&a.kp, t, h, ne, ik, dq, 0)?;
                             g.gemm_dense(&a.qp, t, h, ne, iq, nq, SAME_X)?;
-                            g.qsa_pool(ik, a.ring, a.pool.addr(), a.kn.ptr, step, t, c.n_rot, c.rope_base, eps)?;
+                            g.qsa_pool(ik, qring, qpool.addr(), a.kn.ptr, step, t, c.n_rot, c.rope_base, eps)?;
                             // Rows with at most `top` complete blocks attend densely: no mask while all of them do.
                             if self.pos + t >= super::QSA_POOL * (b.top + 1) {
                                 g.rms_norm(iq, dq, a.qn.ptr, iqn, dq, dq, t * super::QSA_H, eps)?;
                                 g.rope_neox(iqn, dq, t * super::QSA_H, super::QSA_H, c.n_rot, rope, c.rope_base)?;
                                 for r0 in (0..t).step_by(super::QSA_ROWS) {
-                                    g.qsa_select(iqn + (4 * r0 * nq) as u64, a.pool.addr(), b.score.addr(), 0, b.mask.addr() + (4 * r0 * b.mw) as u64,
+                                    g.qsa_select(iqn + (4 * r0 * nq) as u64, qpool.addr(), b.score.addr(), 0, b.mask.addr() + (4 * r0 * b.mw) as u64,
                                                  step, r0, super::QSA_ROWS.min(t - r0), b.nbs, b.top, 0, b.mw)?;
                                 }
                                 (b.mask.addr(), b.mw)
@@ -631,11 +775,11 @@ impl GpuModel<'_> {
                     let (kca, vca) = match &self.kv_stage {
                         Some((sk, sv)) if crate::host_attn::on_host(il) => {
                             let bytes = (g.kv_words((self.pos + t) * kv) * 2).min(sk.len());
-                            g.dtod(&kc[self.cur], 0, sk, 0, bytes)?;
-                            g.dtod(&vc[self.cur], 0, sv, 0, bytes)?;
+                            g.dtod(kc_buf, 0, sk, 0, bytes)?;
+                            g.dtod(vc_buf, 0, sv, 0, bytes)?;
                             (sk.addr(), sv.addr())
                         }
-                        _ => (kc[self.cur].addr(), vc[self.cur].addr()),
+                        _ => (kc_buf.addr(), vc_buf.addr()),
                     };
                     g.attn_prefill_m(at(l.b), kca, vca, if c.q_gate { at(l.a) } else { 0 }, at(l.d), step, t, nh, nkv, hd, 1.0 / (hd as f32).sqrt(), qm, mw, sink_addr, win)?;
                     probe(&mut tr, "q", &pf.slab, at(l.a), nh * qs, t)?;
@@ -665,6 +809,9 @@ impl GpuModel<'_> {
                     (None, Some(hr)) => {
                         g.hc_write(x, mx, at(l.inj), ne, c.hc_n, t, false)?;
                         self.hc_read(&hr[1], x, t, &ha)?;
+                        if let Some((_, mg, _, mlp_msg, gate_buf, rank)) = loop_gate_addrs {
+                            g.ink_ctrl_n(mg.down.addr(), mg.gain.addr(), mg.forget.addr(), h, 1, mlp_msg, gate_buf, h, ne, rank, 1, t)?;
+                        }
                     }
                     _ => unreachable!(),
                 }
@@ -749,7 +896,7 @@ impl GpuModel<'_> {
                         let mut rs: Vec<(usize, usize)> = missed.chunks(STAGE).flat_map(|grp| w.iter().zip(&lx.mats).flat_map(move |(w, mat)| grp.chunk_by(|a, b| *b == a + 1)
                             .map(move |run| (w.data.as_ptr() as usize + run[0] * mat.bytes, run.len() * mat.bytes)))).collect();
                         // Overlap NVMe read-ahead for the next MoE layer's hottest cold experts behind this layer's GEMMs.
-                        if let Some(next_il) = (il + 1..c.n_layer).find(|&j| cache.layer(j).is_some()) {
+                        if let Some(next_il) = step_item.next_moe_il.filter(|&j| cache.layer(j).is_some()) {
                             rs.extend(cache.cold_ranges_for_next(self.m, next_il, 16));
                         }
                         pre.send(rs);
@@ -901,7 +1048,30 @@ impl GpuModel<'_> {
             }
             probe(&mut tr, "| ffn", &pf.slab, x, d, t)?;
             if trace { crate::say!("nan-trace pos {} layer {il}:{tr}", self.pos); tr.clear(); }
-            if il < c.n_layer {
+            if let (Some(ql), Some(pfl)) = (&self.qwen4_loop, &pf.qwen4_loop)
+                && ql.mode_inkling2
+            {
+                let cap = match step_item.phase {
+                    PrefillPhase::Pass0 { li, n_loop } => Some((li, n_loop, pfl.blocks.addr(), pfl.last.addr())),
+                    PrefillPhase::Extra { p_idx, li, n_loop, is_final: false } => {
+                        if p_idx % 2 == 0 {
+                            Some((li, n_loop, pfl.blocks2.as_ref().unwrap().addr(), pfl.last2.as_ref().unwrap().addr()))
+                        } else {
+                            Some((li, n_loop, pfl.blocks.addr(), pfl.last.addr()))
+                        }
+                    }
+                    _ => None,
+                };
+                if let Some((li, n_loop, cb, cl)) = cap {
+                    if (li + 1) % ql.block_size == 0 && li + 1 < n_loop {
+                        let bi = (li + 1) / ql.block_size - 1;
+                        GpuModel::collapse_hc_rows(&**g, ql.mean_gate.addr(), ne, c.hc_n, x, cb + (4 * bi * t * ne) as u64, t)?;
+                    } else if li + 1 == n_loop {
+                        GpuModel::collapse_hc_rows(&**g, ql.mean_gate.addr(), ne, c.hc_n, x, cl, t)?;
+                    }
+                }
+            }
+            if il < c.n_layer && step_item.is_final {
                 if let (Some(dff), Some(df)) = (&pf.dflash_feat, self.dflash.as_ref()) {
                     if let Some(idx) = df.cfg.target_layer_ids.iter().position(|&tl| tl == il) {
                         let n_ids = df.cfg.target_layer_ids.len();

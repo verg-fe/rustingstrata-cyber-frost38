@@ -34,6 +34,7 @@ pub struct Model<'a> {
     pub w: Weights<'a>,
     pub loras: Vec<Lora>,
     pub draft_model: Option<Box<Model<'a>>>,
+    pub qwen4_loop: Option<crate::qwen4_loop::Qwen4LoopSpec>,
     ple: Option<Ple>,
     fast_matvec: bool,
     /// Fast CPU path: LoRA deltas added at run time instead of baked, keyed by the base tensor's data address.
@@ -44,12 +45,19 @@ pub struct Model<'a> {
 struct RtLora { mult: f32, rank: usize, a: Vec<f32>, b: Vec<f32> }
 
 impl Model<'_> {
+    /// Whether any loaded LoRA targets routed experts (`ffn_down_exps.weight`) and therefore needs
+    /// runtime host-assisted patching rather than pure F32 weight baking.
+    pub fn has_expert_lora(&self) -> bool {
+        self.loras.iter().any(|l| l.entries.keys().any(|k| k.ends_with("ffn_down_exps.weight")))
+    }
+
     /// Host memory this process owns outright: baked/synthesized tensors and LoRA factors. The mmapped GGUF is
     /// evictable page cache and is not counted, so models larger than RAM still load.
     pub fn ram_estimate(&self) -> usize {
         let lora: usize = self.loras.iter().flat_map(|l| l.entries.values()).map(|e| (e.a.len() * e.in_dim + e.b.len() * e.out_dim) * 4).sum();
         let dm = self.draft_model.as_ref().map_or(0, |d| d.ram_estimate());
-        self.w.built.values().map(|t| t.data.len()).sum::<usize>() + lora + dm
+        let ql = self.qwen4_loop.as_ref().map_or(0, |l| l.ram_bytes());
+        self.w.built.values().map(|t| t.data.len()).sum::<usize>() + lora + dm + ql
     }
 }
 
@@ -424,7 +432,7 @@ impl<'a> Model<'a> {
             w.get("output_norm.weight")?;
             None
         };
-        let mut m = Model { cfg, w, loras: Vec::new(), draft_model, ple, fast_matvec, lora_rt: HashMap::new() };
+        let mut m = Model { cfg, w, loras: Vec::new(), draft_model, qwen4_loop: None, ple, fast_matvec, lora_rt: HashMap::new() };
         m.apply_lora(loras)?;
         Ok(m)
     }
